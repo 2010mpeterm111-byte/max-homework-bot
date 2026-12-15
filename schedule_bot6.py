@@ -5,12 +5,16 @@ import random
 from datetime import datetime, date
 from maxpyin import AsyncMaxBot, CallbackButton, InlineKeyboard
 
-BOT_TOKEN = "f9LHodD0cOIWz8sohkv4qq_qpzJ1oxYEzxoUwTzZNnAPh6qqcIdrPswz4j2bTanOgwYajqJvjL3E5BJR896A"
-CERT_PATH = "E:/bot_max/russian_trusted_root_ca.cer"
+# ---------- Настройки для Bothost ----------
+# Токен берётся из переменной окружения BOT_TOKEN
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise ValueError("Не найдена переменная окружения BOT_TOKEN")
 
-SCHEDULE_FILE = "E:/bot_max/schedule.json"
-STATS_FILE = "E:/bot_max/stats.json"
-USERS_FILE = "E:/bot_max/users.json"
+# Пути к файлам (на Bothost они будут в рабочей директории контейнера)
+SCHEDULE_FILE = "schedule.json"
+STATS_FILE = "stats.json"
+USERS_FILE = "users.json"
 
 DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_MAP = {"Mon": "Пн", "Tue": "Вт", "Wed": "Ср", "Thu": "Чт",
@@ -94,7 +98,8 @@ async def main():
     global parent_chat_id
 
     print("Бот запущен...")
-    async with AsyncMaxBot(BOT_TOKEN, verify=CERT_PATH) as bot:
+    # На Bothost сертификат Минцифры не требуется для Long Polling
+    async with AsyncMaxBot(BOT_TOKEN) as bot:
         me = await bot.get_me()
         print(f"Успешное подключение: {me.username}")
 
@@ -109,7 +114,6 @@ async def main():
                 chat_id = update.message.recipient.chat_id
                 print(f"Callback: {payload}")
 
-                # --- Меню расписания (только родитель) ---
                 if payload == "schedule_menu":
                     if chat_id != parent_chat_id:
                         await bot.answer_callback(cb.callback_id, notification="Только для родителя")
@@ -153,7 +157,6 @@ async def main():
                     await bot.answer_callback(cb.callback_id, notification="Назад")
                     await bot.send_message(text="Выбери день:", chat_id=chat_id, attachments=[days_keyboard()])
 
-                # --- Задачи ребёнка ---
                 elif payload and payload.startswith("done_"):
                     subject = payload.split("_", 1)[1]
                     pending_photo[chat_id] = subject
@@ -165,7 +168,6 @@ async def main():
                     await bot.answer_callback(cb.callback_id, notification="Принято!")
                     await bot.send_message(text="👌 Хорошо, отдыхай!", chat_id=chat_id)
 
-                # --- Подтверждение родителем ---
                 elif payload and payload.startswith("confirm_"):
                     code = payload.split("_", 1)[1]
                     child = users["children"].get(code)
@@ -196,7 +198,6 @@ async def main():
                 chat_id = message.recipient.chat_id
                 text = message.body.text.strip() if message.body and message.body.text else ""
 
-                # --- /start ---
                 if text == "/start":
                     await bot.send_message(
                         text="Привет! Это бот для домашних заданий.\n\n"
@@ -206,7 +207,6 @@ async def main():
                     )
                     continue
 
-                # --- /iam_parent ---
                 if text == "/iam_parent":
                     parent_chat_id = chat_id
                     users["parent"] = chat_id
@@ -219,7 +219,6 @@ async def main():
                     )
                     continue
 
-                # --- /add_child Имя ---
                 if text.startswith("/add_child"):
                     if chat_id != parent_chat_id:
                         await bot.send_message(text="Только родитель может добавлять детей.", chat_id=chat_id)
@@ -239,7 +238,6 @@ async def main():
                     )
                     continue
 
-                # --- /link КОД ---
                 if text.startswith("/link"):
                     parts = text.split()
                     if len(parts) < 2:
@@ -261,7 +259,6 @@ async def main():
                         await bot.send_message(text="❌ Неверный код.", chat_id=chat_id)
                     continue
 
-                # --- /schedule ---
                 if text == "/schedule":
                     if chat_id != parent_chat_id:
                         await bot.send_message(text="Расписание доступно только родителю.", chat_id=chat_id)
@@ -269,7 +266,6 @@ async def main():
                     await bot.send_message(text="Выбери день:", chat_id=chat_id, attachments=[days_keyboard()])
                     continue
 
-                # --- /stats ---
                 if text == "/stats":
                     if chat_id == parent_chat_id:
                         lines = ["📊 Статистика детей:"]
@@ -285,7 +281,6 @@ async def main():
                             await bot.send_message(text="Ты ещё не привязан. Напиши /link КОД.", chat_id=chat_id)
                     continue
 
-                # --- Пошаговое добавление урока ---
                 state = user_state.get(chat_id)
                 if state and chat_id == parent_chat_id:
                     if state["step"] == "time":
@@ -307,7 +302,6 @@ async def main():
                         await bot.send_message(text=f"📅 {day}. Уроки:", chat_id=chat_id, attachments=[day_menu_keyboard(day)])
                         continue
 
-                # --- Фото от ребёнка ---
                 if message.body and message.body.attachments:
                     for att in message.body.attachments:
                         if att.get("type") in ("image", "photo"):
