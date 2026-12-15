@@ -7,12 +7,11 @@ from datetime import datetime, date
 from pathlib import Path
 from maxpyin import AsyncMaxBot, CallbackButton, InlineKeyboard
 
-# ---------- Настройки для Bothost ----------
+# ---------- Настройки ----------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("Не найдена переменная окружения BOT_TOKEN")
 
-# ---------- Постоянное хранилище Bothost ----------
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -24,18 +23,14 @@ DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_MAP = {"Mon": "Пн", "Tue": "Вт", "Wed": "Ср", "Thu": "Чт",
                "Fri": "Пт", "Sat": "Сб", "Sun": "Вс"}
 
-# ---------- Конвертация сертификата Минцифры ----------
+# ---------- Сертификат Минцифры ----------
 
 def ensure_pem_cert():
-    """Конвертирует .cer (DER) в .pem, если это необходимо"""
     cer_path = "Russian_Trusted_Root_CA.cer"
     pem_path = "/app/certs/russian_trusted_root.pem"
-
     Path("/app/certs").mkdir(parents=True, exist_ok=True)
-
     with open(cer_path, "rb") as f:
         first_line = f.readline()
-
     if b"BEGIN CERTIFICATE" in first_line:
         with open(cer_path, "rb") as src, open(pem_path, "wb") as dst:
             dst.write(src.read())
@@ -44,7 +39,6 @@ def ensure_pem_cert():
             ["openssl", "x509", "-inform", "DER", "-in", cer_path, "-out", pem_path],
             check=True
         )
-
     return pem_path
 
 CERT_PATH = ensure_pem_cert()
@@ -61,17 +55,17 @@ def save_json(path, data):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
-# ---------- Данные ----------
-
 schedule_data = load_json(SCHEDULE_FILE, {day: [] for day in DAYS})
-
 users = load_json(USERS_FILE, {
     "parent": None,
     "children": {},
     "child_to_code": {}
 })
 
-pending_photo = {}
+# Состояния
+pending_photo = {}          # child_chat_id -> subject (ждём фото от ребёнка)
+pending_parent_request = {} # parent_chat_id -> {"child_chat": ..., "subject": ...} (ждём фото от родителя)
+pending_no_hw = {}          # child_chat_id -> {"subject": ..., "day": ...} (уточнение по "не задали")
 user_state = {}
 parent_chat_id = users.get("parent")
 
@@ -107,7 +101,8 @@ async def schedule_task(bot):
                     sent.add(key)
                     kb = InlineKeyboard().add(
                         CallbackButton("✅ Сделал", f"done_{subject}"),
-                        CallbackButton("🤷‍♂️ Не задали", "no_hw"),
+                        CallbackButton("🤷‍♂️ Не задали", f"no_hw_{subject}"),
+                        CallbackButton("📝 Не записал", f"not_written_{subject}"),
                     )
                     await bot.send_message(
                         text=f"📚 {child['name']}, пришло время для: {subject}\n\nТы сделал домашнее задание?",
@@ -135,12 +130,14 @@ async def main():
 
         async for update in bot.poll(types=["message_created", "message_callback"]):
 
+            # ================= CALLBACK =================
             if update.update_type == "message_callback":
                 cb = update.callback
                 payload = cb.payload
                 chat_id = update.message.recipient.chat_id
                 print(f"Callback: {payload}")
 
+                # --- Меню расписания (родитель) ---
                 if payload == "schedule_menu":
                     if chat_id != parent_chat_id:
                         await bot.answer_callback(cb.callback_id, notification="Только для родителя")
@@ -184,17 +181,79 @@ async def main():
                     await bot.answer_callback(cb.callback_id, notification="Назад")
                     await bot.send_message(text="Выбери день:", chat_id=chat_id, attachments=[days_keyboard()])
 
+                # --- Кнопка "Сделал" ---
                 elif payload and payload.startswith("done_"):
                     subject = payload.split("_", 1)[1]
                     pending_photo[chat_id] = subject
                     await bot.answer_callback(cb.callback_id, notification="Отлично! Пришли фото.")
-                    await bot.send_message(text=f"📸 Пришли фото решения по {subject}.", chat_id=chat_id)
+                    await bot.send_message(
+                        text=f"📸 Пришли фото решения по {subject}. Жду!",
+                        chat_id=chat_id,
+                    )
 
-                elif payload == "no_hw":
-                    pending_photo.pop(chat_id, None)
-                    await bot.answer_callback(cb.callback_id, notification="Принято!")
+                # --- Кнопка "Не записал" ---
+                elif payload and payload.startswith("not_written_"):
+                    subject = payload.split("_", 2)[2]
+                    child = users["child_to_code"].get(str(chat_id))
+                    name = users["children"][child]["name"] if child else "Ребёнок"
+                    if parent_chat_id:
+                        pending_parent_request[parent_chat_id] = {
+                            "child_chat": chat_id,
+                            "subject": subject,
+                            "type": "not_written"
+                        }
+                        await bot.answer_callback(cb.callback_id, notification="Запрос отправлен родителю")
+                        await bot.send_message(
+                            text=f"📩 {name} не записал ДЗ по {subject}. Пришлите фото задания (или напишите текст).",
+                            chat_id=parent_chat_id,
+                        )
+                    await bot.send_message(
+                        text=f"⏳ Отправил запрос родителю по {subject}. Жди фото.",
+                        chat_id=chat_id,
+                    )
+
+                # --- Кнопка "Не задали" ---
+                elif payload and payload.startswith("no_hw_"):
+                    subject = payload.split("_", 2)[2]
+                    pending_no_hw[chat_id] = {"subject": subject}
+                    await bot.answer_callback(cb.callback_id, notification="Уточняющий вопрос")
+                    kb = InlineKeyboard().add(
+                        CallbackButton("✅ Точно не задано", f"exact_no_{subject}"),
+                        CallbackButton("📸 Пришли, пожалуйста", f"please_send_{subject}"),
+                    )
+                    await bot.send_message(
+                        text=f"🤔 Уверен, что по {subject} ничего не задали?\nМожет, прислать тебе задание?",
+                        chat_id=chat_id,
+                        attachments=[kb],
+                    )
+
+                # --- "Точно не задано" ---
+                elif payload and payload.startswith("exact_no_"):
+                    subject = payload.split("_", 3)[3]
+                    pending_no_hw.pop(chat_id, None)
+                    await bot.answer_callback(cb.callback_id, notification="Принято")
                     await bot.send_message(text="👌 Хорошо, отдыхай!", chat_id=chat_id)
 
+                # --- "Пришли, пожалуйста" ---
+                elif payload and payload.startswith("please_send_"):
+                    subject = payload.split("_", 3)[3]
+                    pending_no_hw.pop(chat_id, None)
+                    child = users["child_to_code"].get(str(chat_id))
+                    name = users["children"][child]["name"] if child else "Ребёнок"
+                    await bot.answer_callback(cb.callback_id, notification="Запрос отправлен родителю")
+                    await bot.send_message(text="⏳ Отправил запрос родителю. Жди фото задания.", chat_id=chat_id)
+                    if parent_chat_id:
+                        pending_parent_request[parent_chat_id] = {
+                            "child_chat": chat_id,
+                            "subject": subject,
+                            "type": "please_send"
+                        }
+                        await bot.send_message(
+                            text=f"📩 {name} просит прислать задание по {subject}. Отправьте фото.",
+                            chat_id=parent_chat_id,
+                        )
+
+                # --- Подтверждение / Отклонение от родителя ---
                 elif payload and payload.startswith("confirm_"):
                     code = payload.split("_", 1)[1]
                     child = users["children"].get(code)
@@ -206,7 +265,7 @@ async def main():
                     await bot.answer_callback(cb.callback_id, notification="Подтверждено! +5 ⭐")
                     if child.get("chat_id"):
                         await bot.send_message(
-                            text=f"🎉 {child['name']} получил +5 ⭐\n💰 Всего звёзд: {child['stars']}",
+                            text=f"🎉 Молодец, {child['name']}! Ты получил +5 ⭐\n💰 Всего звёзд: {child['stars']}",
                             chat_id=child["chat_id"],
                         )
                     await bot.send_message(text=f"✅ Вы подтвердили задание для {child['name']}.", chat_id=chat_id)
@@ -216,14 +275,19 @@ async def main():
                     child = users["children"].get(code)
                     await bot.answer_callback(cb.callback_id, notification="Отклонено.")
                     if child and child.get("chat_id"):
-                        await bot.send_message(text="❌ Родитель не подтвердил решение. Попробуй ещё раз.", chat_id=child["chat_id"])
-                    await bot.send_message(text=f"❌ Вы отклонили задание.", chat_id=chat_id)
+                        await bot.send_message(
+                            text="❌ Родитель не подтвердил решение. Попробуй ещё раз.",
+                            chat_id=child["chat_id"],
+                        )
+                    await bot.send_message(text="❌ Вы отклонили задание.", chat_id=chat_id)
 
+            # ================= MESSAGE_CREATED =================
             elif update.update_type == "message_created":
                 message = update.message
                 chat_id = message.recipient.chat_id
                 text = message.body.text.strip() if message.body and message.body.text else ""
 
+                # /start
                 if text == "/start":
                     await bot.send_message(
                         text="Привет! Это бот для домашних заданий.\n\n"
@@ -233,6 +297,7 @@ async def main():
                     )
                     continue
 
+                # /iam_parent
                 if text == "/iam_parent":
                     parent_chat_id = chat_id
                     users["parent"] = chat_id
@@ -245,6 +310,7 @@ async def main():
                     )
                     continue
 
+                # /add_child
                 if text.startswith("/add_child"):
                     if chat_id != parent_chat_id:
                         await bot.send_message(text="Только родитель может добавлять детей.", chat_id=chat_id)
@@ -264,6 +330,7 @@ async def main():
                     )
                     continue
 
+                # /link
                 if text.startswith("/link"):
                     parts = text.split()
                     if len(parts) < 2:
@@ -278,13 +345,17 @@ async def main():
                         users["child_to_code"][str(chat_id)] = code
                         save_json(USERS_FILE, users)
                         name = users["children"][code]["name"]
-                        await bot.send_message(text=f"✅ Привязка успешна! Ты {name}. Будем присылать напоминания.", chat_id=chat_id)
+                        await bot.send_message(
+                            text=f"✅ Привязка успешна! Ты {name}. Будем присылать напоминания.",
+                            chat_id=chat_id,
+                        )
                         if parent_chat_id:
                             await bot.send_message(text=f"✅ {name} привязан (chat_id {chat_id}).", chat_id=parent_chat_id)
                     else:
                         await bot.send_message(text="❌ Неверный код.", chat_id=chat_id)
                     continue
 
+                # /schedule
                 if text == "/schedule":
                     if chat_id != parent_chat_id:
                         await bot.send_message(text="Расписание доступно только родителю.", chat_id=chat_id)
@@ -292,6 +363,7 @@ async def main():
                     await bot.send_message(text="Выбери день:", chat_id=chat_id, attachments=[days_keyboard()])
                     continue
 
+                # /stats
                 if text == "/stats":
                     if chat_id == parent_chat_id:
                         lines = ["📊 Статистика детей:"]
@@ -307,6 +379,7 @@ async def main():
                             await bot.send_message(text="Ты ещё не привязан. Напиши /link КОД.", chat_id=chat_id)
                     continue
 
+                # Пошаговое добавление урока (родитель)
                 state = user_state.get(chat_id)
                 if state and chat_id == parent_chat_id:
                     if state["step"] == "time":
@@ -328,28 +401,58 @@ async def main():
                         await bot.send_message(text=f"📅 {day}. Уроки:", chat_id=chat_id, attachments=[day_menu_keyboard(day)])
                         continue
 
+                # ---- Обработка фото ----
                 if message.body and message.body.attachments:
                     for att in message.body.attachments:
                         if att.get("type") in ("image", "photo"):
-                            code = users["child_to_code"].get(str(chat_id))
-                            if code:
-                                if chat_id not in pending_photo:
-                                    await bot.send_message(text="Сначала нажми «✅ Сделал», затем пришли фото.", chat_id=chat_id)
-                                    break
-                                subject = pending_photo[chat_id]
-                                kb = InlineKeyboard().add(
-                                    CallbackButton("✅ Подтвердить", f"confirm_{code}"),
-                                    CallbackButton("❌ Отклонить", f"reject_{code}"),
-                                )
-                                await bot.send_message(
-                                    text=f"📸 {users['children'][code]['name']} прислал фото по {subject}. Проверьте:",
-                                    chat_id=parent_chat_id,
-                                    attachments=[kb],
-                                )
-                                await bot.send_message(text="📤 Фото отправлено родителю.", chat_id=chat_id)
-                            else:
-                                await bot.send_message(text="Фото принимаются только от привязанного ребёнка.", chat_id=chat_id)
-                            break
+                            image_payload = att.get("payload", {})
+                            image_url = image_payload.get("url")
 
-if __name__ == "__main__":
-    asyncio.run(main())
+                            # 1. Фото от ребёнка (ответ на "Сделал")
+                            if chat_id in pending_photo:
+                                subject = pending_photo.pop(chat_id)
+                                code = users["child_to_code"].get(str(chat_id))
+                                child_name = users["children"][code]["name"] if code else "Ребёнок"
+                                await bot.send_message(text="👍 Отлично! Фото отправлено родителю на проверку.", chat_id=chat_id)
+                                if parent_chat_id:
+                                    kb = InlineKeyboard().add(
+                                        CallbackButton("✅ Подтвердить", f"confirm_{code}"),
+                                        CallbackButton("❌ Отклонить", f"reject_{code}"),
+                                    )
+                                    # Пересылаем фото родителю (по URL)
+                                    if image_url:
+                                        await bot.send_message(
+                                            text=f"📸 {child_name} прислал фото по {subject}. Проверьте:",
+                                            chat_id=parent_chat_id,
+                                            attachments=[{"type": "image", "payload": {"url": image_url}}],
+                                        )
+                                    else:
+                                        await bot.send_message(
+                                            text=f"📸 {child_name} прислал фото по {subject} (URL недоступен).",
+                                            chat_id=parent_chat_id,
+                                        )
+                                    await bot.send_message(
+                                        text="Подтвердите или отклоните:",
+                                        chat_id=parent_chat_id,
+                                        attachments=[kb],
+                                    )
+                                break
+
+                            # 2. Фото от родителя (ответ на запрос ребёнка)
+                            if chat_id == parent_chat_id and chat_id in pending_parent_request:
+                                req = pending_parent_request.pop(chat_id)
+                                target_child = req["child_chat"]
+                                subject = req["subject"]
+                                if image_url:
+                                    await bot.send_message(
+                                        text=f"📸 Родитель прислал задание по {subject}:",
+                                        chat_id=target_child,
+                                        attachments=[{"type": "image", "payload": {"url": image_url}}],
+                                    )
+                                else:
+                                    await bot.send_message(
+                                        text=f"📸 Родитель прислал задание по {subject} (фото недоступно).",
+                                        chat_id=target_child,
+                                    )
+                                await bot.send_message(text="✅ Фото задания отправлено ребёнку.", chat_id=chat_id)
+                                break
