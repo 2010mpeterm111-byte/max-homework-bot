@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import random
-import urllib.request
+import subprocess
 from datetime import datetime, date
 from pathlib import Path
 from maxpyin import AsyncMaxBot, CallbackButton, InlineKeyboard
@@ -20,25 +20,33 @@ DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_MAP = {"Mon": "Пн", "Tue": "Вт", "Wed": "Ср", "Thu": "Чт",
                "Fri": "Пт", "Sat": "Сб", "Sun": "Вс"}
 
-# ---------- Автоматическая загрузка сертификатов Минцифры ----------
+# ---------- Конвертация сертификата Минцифры ----------
 
-def ensure_mincifry_certs():
-    """Скачивает сертификаты Минцифры и создаёт общий bundle"""
-    root_url = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
-    sub_url = "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
+def ensure_pem_cert():
+    """Конвертирует .cer (DER) в .pem, если это необходимо"""
+    cer_path = "Russian_Trusted_Root_CA.cer"
+    pem_path = "/app/certs/russian_trusted_root.pem"
+    
+    Path("/app/certs").mkdir(parents=True, exist_ok=True)
+    
+    # Проверяем, является ли файл уже PEM
+    with open(cer_path, "rb") as f:
+        first_line = f.readline()
+    
+    if b"BEGIN CERTIFICATE" in first_line:
+        # Уже PEM — просто копируем
+        with open(cer_path, "rb") as src, open(pem_path, "wb") as dst:
+            dst.write(src.read())
+    else:
+        # DER — конвертируем через openssl
+        subprocess.run(
+            ["openssl", "x509", "-inform", "DER", "-in", cer_path, "-out", pem_path],
+            check=True
+        )
+    
+    return pem_path
 
-    cert_dir = Path("/app/certs")
-    cert_dir.mkdir(parents=True, exist_ok=True)
-
-    root_data = urllib.request.urlopen(root_url, timeout=30).read()
-    sub_data = urllib.request.urlopen(sub_url, timeout=30).read()
-
-    bundle_path = cert_dir / "russian_trusted_ca_bundle.crt"
-    bundle_path.write_bytes(root_data + sub_data)
-
-    return str(bundle_path)
-
-CERT_PATH = ensure_mincifry_certs()
+CERT_PATH = ensure_pem_cert()
 
 # ---------- JSON ----------
 
