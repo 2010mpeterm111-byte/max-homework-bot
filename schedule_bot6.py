@@ -99,7 +99,8 @@ async def main():
 
     print("Бот запущен...")
     # На Bothost сертификат Минцифры не требуется для Long Polling
-    async with AsyncMaxBot(BOT_TOKEN) as bot:
+    CERT_PATH = "russian_trusted_root_ca.cer"  
+    async with AsyncMaxBot(BOT_TOKEN, verify=CERT_PATH) as bot:
         me = await bot.get_me()
         print(f"Успешное подключение: {me.username}")
 
