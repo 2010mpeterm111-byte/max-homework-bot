@@ -12,9 +12,13 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("Не найдена переменная окружения BOT_TOKEN")
 
-SCHEDULE_FILE = "schedule.json"
-STATS_FILE = "stats.json"
-USERS_FILE = "users.json"
+# ---------- Постоянное хранилище Bothost ----------
+DATA_DIR = os.getenv("DATA_DIR", "/app/data")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
+STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
 
 DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_MAP = {"Mon": "Пн", "Tue": "Вт", "Wed": "Ср", "Thu": "Чт",
@@ -26,24 +30,21 @@ def ensure_pem_cert():
     """Конвертирует .cer (DER) в .pem, если это необходимо"""
     cer_path = "Russian_Trusted_Root_CA.cer"
     pem_path = "/app/certs/russian_trusted_root.pem"
-    
+
     Path("/app/certs").mkdir(parents=True, exist_ok=True)
-    
-    # Проверяем, является ли файл уже PEM
+
     with open(cer_path, "rb") as f:
         first_line = f.readline()
-    
+
     if b"BEGIN CERTIFICATE" in first_line:
-        # Уже PEM — просто копируем
         with open(cer_path, "rb") as src, open(pem_path, "wb") as dst:
             dst.write(src.read())
     else:
-        # DER — конвертируем через openssl
         subprocess.run(
             ["openssl", "x509", "-inform", "DER", "-in", cer_path, "-out", pem_path],
             check=True
         )
-    
+
     return pem_path
 
 CERT_PATH = ensure_pem_cert()
