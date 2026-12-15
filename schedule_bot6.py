@@ -2,16 +2,16 @@ import asyncio
 import json
 import os
 import random
+import urllib.request
 from datetime import datetime, date
+from pathlib import Path
 from maxpyin import AsyncMaxBot, CallbackButton, InlineKeyboard
 
 # ---------- Настройки для Bothost ----------
-# Токен берётся из переменной окружения BOT_TOKEN
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("Не найдена переменная окружения BOT_TOKEN")
 
-# Пути к файлам (на Bothost они будут в рабочей директории контейнера)
 SCHEDULE_FILE = "schedule.json"
 STATS_FILE = "stats.json"
 USERS_FILE = "users.json"
@@ -19,6 +19,26 @@ USERS_FILE = "users.json"
 DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_MAP = {"Mon": "Пн", "Tue": "Вт", "Wed": "Ср", "Thu": "Чт",
                "Fri": "Пт", "Sat": "Сб", "Sun": "Вс"}
+
+# ---------- Автоматическая загрузка сертификатов Минцифры ----------
+
+def ensure_mincifry_certs():
+    """Скачивает сертификаты Минцифры и создаёт общий bundle"""
+    root_url = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
+    sub_url = "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
+
+    cert_dir = Path("/app/certs")
+    cert_dir.mkdir(parents=True, exist_ok=True)
+
+    root_data = urllib.request.urlopen(root_url, timeout=30).read()
+    sub_data = urllib.request.urlopen(sub_url, timeout=30).read()
+
+    bundle_path = cert_dir / "russian_trusted_ca_bundle.crt"
+    bundle_path.write_bytes(root_data + sub_data)
+
+    return str(bundle_path)
+
+CERT_PATH = ensure_mincifry_certs()
 
 # ---------- JSON ----------
 
@@ -38,12 +58,12 @@ schedule_data = load_json(SCHEDULE_FILE, {day: [] for day in DAYS})
 
 users = load_json(USERS_FILE, {
     "parent": None,
-    "children": {},          # {code: {"name": "...", "chat_id": None, "stars": 0}}
-    "child_to_code": {}      # {chat_id: code}
+    "children": {},
+    "child_to_code": {}
 })
 
-pending_photo = {}   # child_chat_id -> subject
-user_state = {}      # chat_id -> {...}
+pending_photo = {}
+user_state = {}
 parent_chat_id = users.get("parent")
 
 # ---------- Клавиатуры ----------
@@ -98,8 +118,6 @@ async def main():
     global parent_chat_id
 
     print("Бот запущен...")
-    # На Bothost сертификат Минцифры не требуется для Long Polling
-    CERT_PATH = "russian_trusted_root_ca.cer"  
     async with AsyncMaxBot(BOT_TOKEN, verify=CERT_PATH) as bot:
         me = await bot.get_me()
         print(f"Успешное подключение: {me.username}")
@@ -108,7 +126,6 @@ async def main():
 
         async for update in bot.poll(types=["message_created", "message_callback"]):
 
-            # --- CALLBACK ---
             if update.update_type == "message_callback":
                 cb = update.callback
                 payload = cb.payload
@@ -193,7 +210,6 @@ async def main():
                         await bot.send_message(text="❌ Родитель не подтвердил решение. Попробуй ещё раз.", chat_id=child["chat_id"])
                     await bot.send_message(text=f"❌ Вы отклонили задание.", chat_id=chat_id)
 
-            # --- MESSAGE_CREATED ---
             elif update.update_type == "message_created":
                 message = update.message
                 chat_id = message.recipient.chat_id
