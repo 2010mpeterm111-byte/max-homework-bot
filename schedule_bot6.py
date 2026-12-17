@@ -107,11 +107,18 @@ async def notify_next_lesson(bot, child_chat, child_name, day_ru, current_time):
 async def schedule_task(bot):
     sent = set()
     last_day = None
+    last_minute = None
     while True:
         try:
             now = datetime.now(MSK)
             day_ru = WEEKDAY_MAP.get(now.strftime("%a"), "Пн")
             time_now = now.strftime("%H:%M")
+
+            # Отладка: раз в минуту выводим состояние
+            if time_now != last_minute:
+                last_minute = time_now
+                lessons_today = schedule_data.get(day_ru, [])
+                print(f"ТИК МСК: {day_ru} {time_now} | уроки: {lessons_today}", flush=True)
 
             # Сброс sent при смене дня
             if day_ru != last_day:
