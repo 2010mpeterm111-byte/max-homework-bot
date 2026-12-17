@@ -5,6 +5,7 @@ import random
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from maxpyin import AsyncMaxBot, CallbackButton, InlineKeyboard
 
 print("START", flush=True)
@@ -20,6 +21,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 SCHEDULE_FILE = os.path.join(DATA_DIR, "schedule.json")
 USERS_FILE = os.path.join(DATA_DIR, "users.json")
 
+MSK = ZoneInfo("Europe/Moscow")
 DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_MAP = {"Mon": "Пн", "Tue": "Вт", "Wed": "Ср", "Thu": "Чт",
                "Fri": "Пт", "Sat": "Сб", "Sun": "Вс"}
@@ -67,10 +69,10 @@ users = load_json(USERS_FILE, {
 })
 
 # ---------- Состояния ----------
-pending_photo = {}           # child_chat -> subject
-pending_parent_request = {}  # parent_chat -> {"child_chat": ..., "subject": ..., "type": ...}
-pending_no_hw = {}           # child_chat -> {"subject": ..., "day": ...}
-user_state = {}              # parent_chat -> {"step": ..., "day": ...}
+pending_photo = {}
+pending_parent_request = {}
+pending_no_hw = {}
+user_state = {}
 parent_chat_id = users.get("parent")
 
 # ---------- Клавиатуры ----------
@@ -85,7 +87,7 @@ def day_menu_keyboard(day):
     buttons.append(CallbackButton("⬅️ Назад", "back_days"))
     return InlineKeyboard().add(*buttons)
 
-# ---------- Уведомление о следующем уроке ----------
+# ---------- Следующий урок ----------
 async def notify_next_lesson(bot, child_chat, child_name, day_ru, current_time):
     lessons = schedule_data.get(day_ru, [])
     next_lessons = [(t, s) for t, s in lessons if t > current_time]
@@ -104,11 +106,17 @@ async def notify_next_lesson(bot, child_chat, child_name, day_ru, current_time):
 # ---------- Расписание ----------
 async def schedule_task(bot):
     sent = set()
+    last_day = None
     while True:
         try:
-            now = datetime.now()
+            now = datetime.now(MSK)
             day_ru = WEEKDAY_MAP.get(now.strftime("%a"), "Пн")
             time_now = now.strftime("%H:%M")
+
+            # Сброс sent при смене дня
+            if day_ru != last_day:
+                sent.clear()
+                last_day = day_ru
 
             for code, child in users.get("children", {}).items():
                 child_chat = child.get("chat_id")
@@ -129,13 +137,10 @@ async def schedule_task(bot):
                             attachments=[kb],
                         )
                         print(f"Напоминание {child['name']}: {day_ru} {time} {subject}", flush=True)
-
-            if time_now == "00:00":
-                sent.clear()
         except Exception as e:
             print(f"Ошибка schedule_task: {e}", flush=True)
 
-        await asyncio.sleep(30)
+        await asyncio.sleep(15)
 
 # ---------- Основной цикл ----------
 async def main():
@@ -150,7 +155,6 @@ async def main():
 
         async for update in bot.poll(types=["message_created", "message_callback"]):
             try:
-                # ================= CALLBACK =================
                 if update.update_type == "message_callback":
                     cb = update.callback
                     payload = cb.payload
@@ -239,7 +243,7 @@ async def main():
 
                     elif payload and payload.startswith("no_hw_"):
                         subject = payload.split("_", 2)[2]
-                        day_ru = WEEKDAY_MAP.get(datetime.now().strftime("%a"), "Пн")
+                        day_ru = WEEKDAY_MAP.get(datetime.now(MSK).strftime("%a"), "Пн")
                         pending_no_hw[chat_id] = {"subject": subject, "day": day_ru}
                         await bot.answer_callback(cb.callback_id, notification="Уточняющий вопрос")
                         kb = InlineKeyboard().add(
@@ -254,9 +258,10 @@ async def main():
 
                     elif payload and payload.startswith("exact_no_"):
                         subject = payload.split("_", 3)[3]
-                        info = pending_no_hw.pop(chat_id, {"day": WEEKDAY_MAP.get(datetime.now().strftime("%a"), "Пн")})
-                        day_ru = info.get("day", WEEKDAY_MAP.get(datetime.now().strftime("%a"), "Пн"))
-                        current_time = datetime.now().strftime("%H:%M")
+                        now_msk = datetime.now(MSK)
+                        info = pending_no_hw.pop(chat_id, {"day": WEEKDAY_MAP.get(now_msk.strftime("%a"), "Пн")})
+                        day_ru = info.get("day", WEEKDAY_MAP.get(now_msk.strftime("%a"), "Пн"))
+                        current_time = now_msk.strftime("%H:%M")
                         child_code = users["child_to_code"].get(str(chat_id))
                         name = users["children"][child_code]["name"] if child_code else "Ребёнок"
                         await bot.answer_callback(cb.callback_id, notification="Принято")
@@ -308,7 +313,6 @@ async def main():
                             )
                         await bot.send_message(text="❌ Вы отклонили задание.", chat_id=chat_id)
 
-                # ================= MESSAGE_CREATED =================
                 elif update.update_type == "message_created":
                     message = update.message
                     chat_id = message.recipient.chat_id
@@ -400,7 +404,6 @@ async def main():
                                 await bot.send_message(text="Ты ещё не привязан. Напиши /link КОД.", chat_id=chat_id)
                         continue
 
-                    # Пошаговое добавление урока
                     state = user_state.get(chat_id)
                     if state and chat_id == parent_chat_id:
                         if state["step"] == "time":
@@ -426,14 +429,12 @@ async def main():
                             )
                             continue
 
-                    # ---- Обработка фото ----
                     if message.body and message.body.attachments:
                         for att in message.body.attachments:
                             if att.get("type") in ("image", "photo"):
                                 image_payload = att.get("payload", {})
                                 image_url = image_payload.get("url")
 
-                                # 1. Фото от ребёнка (ответ на "Сделал")
                                 if chat_id in pending_photo:
                                     subject = pending_photo.pop(chat_id)
                                     code = users["child_to_code"].get(str(chat_id))
@@ -465,7 +466,6 @@ async def main():
                                         )
                                     break
 
-                                # 2. Фото от родителя (ответ на запрос ребёнка)
                                 if chat_id == parent_chat_id and chat_id in pending_parent_request:
                                     req = pending_parent_request.pop(chat_id)
                                     target_child = req["child_chat"]
